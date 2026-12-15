@@ -49,7 +49,7 @@ rome song add "my song" drums.wav vocals.wav bass.wav other.wav
 Use the Marisko Bluetooth build with the SP-1’s factory radio software.
 It sends the live 48 kHz stereo mix, including faders, loops and transport
 effects, over Bluetooth Classic A2DP. No separate radio setup is required.
-The older `marisko.bin` at the repository root predates this feature. Use the Bluetooth build from [releases](https://github.com/jackiscool123123121/marisko/releases).
+The [prebuilt firmware](#prebuilt-firmware) includes this Bluetooth build.
 
 1. Put your headphones in pairing mode. Start with the volume low.
 2. **Tap Function three times** with less than 350 ms between taps.
@@ -165,7 +165,12 @@ see **[contributing.md](CONTRIBUTING.md)** for rules & guidelines.
 
 ## prebuilt firmware
 
-`marisko.bin` is the built firmware binary (see [releases](https://github.com/jackiscool123123121/marisko/releases) / `build/`). **this is a wip build — do not flash production hardware yet.** once stable, flashing instructions land here.
+[`marisko.bin`](marisko.bin) is the same Bluetooth v2 binary shipped in the
+[v0.9.0 release](https://github.com/jackiscool123123121/marisko/releases/tag/v0.9.0).
+Use the release checksum to verify the download. V2 passed automated link
+and playback tests; physical headphone testing of v2 has not been independently
+verified. Keep a known-good firmware copy and see [BUILDING.md](BUILDING.md)
+for flashing instructions.
 
 ## license
 
