@@ -5,6 +5,7 @@
 #include "audio.h"
 #include "saadc.h"
 #include "battery.h"
+#include "bluetooth.h"
 #include "util.h"
 
 #include <zephyr/device.h>
@@ -169,7 +170,7 @@ static void handle_extcsd_dump(void)
 static void handle_read_block(const uint8_t *payload, uint32_t plen)
 {
 	if (plen < 4) { send_err(); return; }
-	audio_pause();
+	audio_stop_for_io();
 	k_sleep(K_MSEC(10));   /* let any in-flight feed-thread read finish */
 	uint32_t addr = (uint32_t)payload[0]        | ((uint32_t)payload[1] << 8) |
 	                ((uint32_t)payload[2] << 16) | ((uint32_t)payload[3] << 24);
@@ -184,7 +185,7 @@ static uint8_t s_probe_rb[512];
 static void handle_write_probe(const uint8_t *payload, uint32_t plen)
 {
 	if (plen < 4) { send_err(); return; }
-	audio_pause();
+	audio_stop_for_io();
 	k_sleep(K_MSEC(10));
 	uint32_t addr = (uint32_t)payload[0]        | ((uint32_t)payload[1] << 8) |
 	                ((uint32_t)payload[2] << 16) | ((uint32_t)payload[3] << 24);
@@ -209,7 +210,7 @@ static void handle_write_probe(const uint8_t *payload, uint32_t plen)
 static void handle_write_stress(const uint8_t *payload, uint32_t plen)
 {
 	if (plen < 4) { send_err(); return; }
-	audio_pause();
+	audio_stop_for_io();
 	k_sleep(K_MSEC(10));
 	uint32_t count = (uint32_t)payload[0]        | ((uint32_t)payload[1] << 8) |
 	                 ((uint32_t)payload[2] << 16) | ((uint32_t)payload[3] << 24);
@@ -272,7 +273,7 @@ static void handle_codec_diag(void)
 
 static void handle_disk_format(void)
 {
-	audio_pause();
+	audio_stop_for_io();
 	k_sleep(K_MSEC(10));
 	upload_abort();
 	if (!disk_format()) { send_err(); return; }
@@ -299,7 +300,7 @@ static void handle_song_begin(const uint8_t *payload, uint32_t plen)
 	 * pausing after it left that read racing the feed thread. (The eMMC bus
 	 * lock makes this correct either way; pausing first just keeps the feed
 	 * from queueing up behind rome's disk ops.) */
-	audio_pause();
+	audio_stop_for_io();
 
 	if (!ensure_hdr()) { send_err(); return; }
 
@@ -519,7 +520,7 @@ static void handle_song_commit(void)
 	 * scan only ran once at boot (main.c), so uploading to a device that had
 	 * no songs left the feed thread with block_count == 0 — play did nothing
 	 * until a reboot, with no indication why. */
-	audio_pause();
+	audio_stop_for_io();
 	audio_set_source(AUDIO_SRC_ADPCM);
 	audio_set_playlist(g_hdr.song_count, g_upload.song_idx);
 	audio_set_levels_enabled(g_hdr.version >= 2);
@@ -582,6 +583,13 @@ static void handle_catalog_read(void)
 static void dispatch(uint8_t cmd, const uint8_t *payload, uint32_t plen)
 {
 	switch (cmd) {
+	case USB_CMD_BT_DIAG: {
+		uint8_t data[120];
+		if (plen) { send_err(); break; }
+		bluetooth_diag(data);
+		send_ok(data, sizeof(data));
+		break;
+	}
 	case USB_CMD_PING:         handle_ping();                          break;
 	case USB_CMD_DISK_INFO:    handle_disk_info();                     break;
 	case USB_CMD_DISK_FORMAT:  handle_disk_format();                   break;

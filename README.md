@@ -4,7 +4,9 @@
 
 ![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/jackiscool123123121/marisko/total)
 
-![mairisko image guide](https://github.com/jackiscool123123121/marisko/blob/main/download.png?raw=true)
+![Marisko SP-1 controls: Bluetooth, transport and power](docs/controls.svg)
+
+[Bluetooth controls in text](#bluetooth-headphones) · [Live transport](#live-transport) · [Original illustrated guide](download.png)
 
 
 named after the [marisko flower](https://en.wikipedia.org/wiki/Cypripedium_calceolus)  
@@ -42,6 +44,39 @@ then upload songs:
 rome song add "my song" drums.wav vocals.wav bass.wav other.wav
 ```
 
+## Bluetooth headphones
+
+Use the Marisko Bluetooth build with the SP-1’s factory radio software.
+It sends the live 48 kHz stereo mix, including faders, loops and transport
+effects, over Bluetooth Classic A2DP. No separate radio setup is required.
+The [prebuilt firmware](#prebuilt-firmware) includes this Bluetooth build.
+
+1. Put your headphones in pairing mode. Start with the volume low.
+2. **Tap Function three times** with less than 350 ms between taps.
+   The four track LEDs fade together during the search. If a headset is
+   already saved, three taps reconnect to it.
+3. If multiple receivers are found, the available track LEDs pulse.
+   Press one lit track button to choose. T1 has the strongest signal.
+   To see receiver names over USB, run `python3 scripts/bluetooth_status.py`
+   with pyserial installed and other serial tools closed.
+4. A sweep across the four LEDs confirms streaming. Use the normal volume
+   buttons. Four quick flashes mean the attempt failed.
+
+**Three more taps** switch Bluetooth off and return to the jack or speaker.
+To pair a different headset, tap twice, **hold the third press for one
+second**, then release when the LEDs start breathing. Holding that third press for three seconds switches
+the radio off. A single uninterrupted three-second Function hold still powers
+down the player.
+
+Bluetooth starts off after a reboot. Marisko remembers one successful bond
+in the main processor's flash once playback is idle or on normal shutdown.
+If that space is unavailable, pairing still works for the session.
+An unexpected disconnect pauses the music and drains the wireless audio
+before restoring local output. Press Play to resume.
+
+The [Bluetooth validation notes](tests/bluetooth.md) cover compatibility,
+status codes, storage and the limits of the simulations.
+
 ## features
 
 `this project is in the very early stages of development, so as of now pretty much anything could pass as a "feature"`
@@ -72,7 +107,8 @@ rome song add "my song" drums.wav vocals.wav bass.wav other.wav
 
 ## hardware
 
-- nRF52840 (runs a stripped [Zephyr RTOS](https://www.zephyrproject.org/) app at flash `0x20000`, max `0xdefff`)
+- CYBT-353027-02 Bluetooth Classic module on UART0 and the shared I2S bus
+- nRF52840 (runs a stripped [Zephyr RTOS](https://www.zephyrproject.org/) app at flash `0x20000`, app ends by `0xdcfff`, pairing pages `0xdd000–0xdefff`)
 - eMMC storage for stems (eMMC protocol via `emmc.c`/`disk.c`)
 - CS42L42 (headphone codec) + TAS2505 (speaker amp) over I2C/I2S
 - saadc / pwm for the volume & transport ladder and playback leds
@@ -114,6 +150,9 @@ see **[contributing.md](CONTRIBUTING.md)** for rules & guidelines.
 
 ## credits
 
+- [Tape Looper](https://github.com/chattock/sp1-tape-looper/tree/5c5835d5e4713868b02de918d0de5885c80d3d0e) by chattock provided the Function timing, LED patterns and radio startup reference. [MIT notice](LICENSES/sp1-tape-looper.txt)
+- [SP-Mix](https://github.com/chillingartist/sp-mix/tree/fdb085f0dffe5122a2007b08859e9058a97fe292) by chillingartist documented the factory WICED A2DP source, I2S routing and reconnect sequence. [MIT notice](LICENSES/sp-mix.txt)
+
 - **[zephyr rtos](https://www.zephyrproject.org/)** + **[nrf connect sdk](https://www.nordicsemi.com/Products/Development-software/nrf-connect-sdk)** — the foundation this firmware runs on
 - **[sp-1 developer wiki](https://github.com/timknapen/SP-1-dev)** by tim knapen — hardware documentation, pinouts, and bootloader specs
 - **[solderless](https://solderless.engineering)** — the web-based firmware and stem loader that makes all of this possible without opening the device
@@ -126,8 +165,38 @@ see **[contributing.md](CONTRIBUTING.md)** for rules & guidelines.
 
 ## prebuilt firmware
 
-`marisko.bin` is the built firmware binary (see [releases](https://github.com/jackiscool123123121/marisko/releases) / `build/`). **this is a wip build — do not flash production hardware yet.** once stable, flashing instructions land here.
+[`marisko.bin`](marisko.bin) is the same Bluetooth v2 binary shipped in the
+[v0.9.0 release](https://github.com/jackiscool123123121/marisko/releases/tag/v0.9.0).
+Use the release checksum to verify the download. V2 passed automated link
+and playback tests; physical headphone testing of v2 has not been independently
+verified. Keep a known-good firmware copy and see [BUILDING.md](BUILDING.md)
+for flashing instructions.
 
 ## license
 
 [MIT](LICENSE)
+
+## Live transport
+
+Tap Play to start or pause with an 85 ms pitch sweep. Hold Play for
+300 ms to loop.
+
+Following Basic mode on page 2 of the TE manual, use the rocker alone to
+skip tracks. Hold Function first, then use the rocker to shuttle. Next
+ramps to 2.5× over 128 ms while raising the pitch by four semitones
+(a major third). Previous ramps through zero to 1× backward. Release
+either button to return to normal playback at the new position.
+
+Reverse uses up to about 82 seconds of recent decoder history in this song.
+It stops at the oldest available position until release. The reverse mix
+updates once per decoded window (up to 128 ms). Forward playback uses the
+live stem gains on every source block.
+
+Audio reads use SPIM3 at 16 MHz, with an 8 MHz retry and finally GPIO
+if DMA reads fail. Fast-forward always targets 2.5×. GPIO alone is too
+slow for sustained 2.5× on the tested player. Run `rome audio -c 30`
+during playback to check read timings and changes in recovery, write
+failure and CRC counters. The printed 2670 µs budget is for ordinary
+playback only.
+
+See [transport validation](tests/transport.md) for test conditions.

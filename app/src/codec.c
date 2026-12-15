@@ -329,8 +329,8 @@ bool codec_speaker_mute(bool mute)
 		       tas_write(0, 63, 0x30) &&
 		       tas_write(1, 45, 0x00);
 	}
-	return tas_write(1, 46, 0x00) &&
-	       tas_write(1, 48, 0x50) &&
+	/* The caller already set R46 to the user volume. */
+	return tas_write(1, 48, 0x50) &&
 	       tas_write(1, 45, 0x02) &&
 	       tas_write(0, 63, 0xB0) &&
 	       tas_write(0, 65, 0x0A) &&

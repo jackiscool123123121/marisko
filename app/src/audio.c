@@ -1,4 +1,5 @@
 #include "audio.h"
+#include <string.h>
 #include "codec.h"
 #include "emmc.h"
 #include "disk.h"
@@ -54,22 +55,43 @@ static void tone_reset(void)
  * Channels 0 (L) and 1 (R) of stem 0. State carries across blocks.
  * Disk layout: ch0 = bytes [0..63], ch1 = bytes [64..127], low nibble first.
  */
-static const int16_t s_step_table[89] = {
-	7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28,
-	31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
-	130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408,
-	449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282,
-	1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660,
-	4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
-	11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623,
-	27086, 29794, 32767
+/* Each flash entry packs a signed delta above the next step index.
+ * Keep IMA's separate truncations, including for negative nibbles. */
+#define DELTA(d,n) (((d)>>3) + ((n)&1 ? (d)>>2 : 0) + ((n)&2 ? (d)>>1 : 0) + ((n)&4 ? (d) : 0))
+#define ENTRY(i,d,n,j) (DELTA(d,n) * ((n)&8 ? -256 : 256) + CLAMP((i)+(j),0,88))
+#define HALF(i,d,n) ENTRY(i,d,n,-1), ENTRY(i,d,n+1,-1), ENTRY(i,d,n+2,-1), ENTRY(i,d,n+3,-1), \
+                    ENTRY(i,d,n+4,2), ENTRY(i,d,n+5,4), ENTRY(i,d,n+6,6), ENTRY(i,d,n+7,8)
+#define ROW(i,d) { HALF(i,d,0), HALF(i,d,8) }
+static const int32_t s_ima[89][16] = {
+	ROW(0,7), ROW(1,8), ROW(2,9), ROW(3,10), ROW(4,11),
+	ROW(5,12), ROW(6,13), ROW(7,14), ROW(8,16), ROW(9,17),
+	ROW(10,19), ROW(11,21), ROW(12,23), ROW(13,25), ROW(14,28),
+	ROW(15,31), ROW(16,34), ROW(17,37), ROW(18,41), ROW(19,45),
+	ROW(20,50), ROW(21,55), ROW(22,60), ROW(23,66), ROW(24,73),
+	ROW(25,80), ROW(26,88), ROW(27,97), ROW(28,107), ROW(29,118),
+	ROW(30,130), ROW(31,143), ROW(32,157), ROW(33,173), ROW(34,190),
+	ROW(35,209), ROW(36,230), ROW(37,253), ROW(38,279), ROW(39,307),
+	ROW(40,337), ROW(41,371), ROW(42,408), ROW(43,449), ROW(44,494),
+	ROW(45,544), ROW(46,598), ROW(47,658), ROW(48,724), ROW(49,796),
+	ROW(50,876), ROW(51,963), ROW(52,1060), ROW(53,1166), ROW(54,1282),
+	ROW(55,1411), ROW(56,1552), ROW(57,1707), ROW(58,1878), ROW(59,2066),
+	ROW(60,2272), ROW(61,2499), ROW(62,2749), ROW(63,3024), ROW(64,3327),
+	ROW(65,3660), ROW(66,4026), ROW(67,4428), ROW(68,4871), ROW(69,5358),
+	ROW(70,5894), ROW(71,6484), ROW(72,7132), ROW(73,7845), ROW(74,8630),
+	ROW(75,9493), ROW(76,10442), ROW(77,11487), ROW(78,12635), ROW(79,13899),
+	ROW(80,15289), ROW(81,16818), ROW(82,18500), ROW(83,20350), ROW(84,22385),
+	ROW(85,24623), ROW(86,27086), ROW(87,29794), ROW(88,32767),
 };
-static const int8_t s_index_table[16] = {
-	-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8
-};
+#undef ROW
+#undef HALF
+#undef ENTRY
+#undef DELTA
 
-static int16_t  s_pred[8];
-static int8_t   s_sidx[8];
+struct decoder {
+	int16_t pred[8];
+	uint8_t idx[8];
+};
+static struct decoder s_dec;
 static uint32_t s_song_block_start;
 static uint32_t s_song_block_count;
 static uint32_t s_cur_block;
@@ -87,33 +109,29 @@ static volatile bool s_loop_active;
 static volatile bool s_loop_start_req;
 static volatile uint8_t s_loop_div_idx = 2u;
 static uint32_t s_loop_start, s_loop_end;
-static int16_t s_loop_pred[8];
-static int8_t s_loop_sidx[8];
+static struct decoder s_loop_dec;
 
-/* In-RAM loop cache.  Looping by re-reading the loop region off eMMC on every
- * pass would stall the feed thread at the seam (a blocking CMD18 refill the
- * moment the wrap needs a block no longer in the 64-block prefetch window),
- * which is audible as a ~0.5 s gap.  Instead, load the whole loop region into
- * RAM once at loop start and serve every wrap from it: the seam becomes a pure
- * pointer reset, so it is seamless.  Loops larger than the cache fall back to
- * the prefetch path (still works, just seeks at the seam).
- *
- * Prefetch, the baked level array and the loop cache share one RAM pool.
- * Prefetch + levels are never both live while looping (the track LEDs show the
- * loop divider instead of stem levels), so the loop cache reuses those bytes —
- * net-zero RAM (pf 32 KB + lvl 24 KB = 56 KB) yet covers the default ~93-block
- * loop entirely in RAM. */
-#define PREFETCH_BLOCKS 64u        /* see prefetch comment below */
-#define LOOP_CAP_BLOCKS 96u        /* ≤ (PREFETCH_BLOCKS*512 + LVL_MAX_BYTES)/512 */
-#define LVL_MAX_BYTES   24576u     /* baked-level RAM cap (see levels comment) */
+/* The prefetch and levels share a 48 KiB pool with the loop and
+ * reverse caches. Shorter reads leave 8 KiB of the original 56 KiB
+ * for a stereo PCM ring that stays valid across all playback modes. */
+#define PREFETCH_BLOCKS 48u
+#define LOOP_CAP_BLOCKS 96u
+#define LVL_MAX_BYTES   24576u
+#define WINDOW 48u
+#define PCM_FRAMES 2048u
+static int16_t s_ring[PCM_FRAMES * CHANNELS] __aligned(4);
 union audio_buf {
 	struct {
 		uint8_t pf[PREFETCH_BLOCKS * 512u];
 		uint8_t lvl[LVL_MAX_BYTES];
 	} normal;
+	struct {
+		uint8_t encoded[WINDOW][512];
+		int16_t pcm[WINDOW][256];
+	} reverse;
 	uint8_t loop[LOOP_CAP_BLOCKS * 512u];
 };
-static union audio_buf s_audio_buf;
+static union audio_buf s_audio_buf __aligned(4);
 #define s_pf_buf  s_audio_buf.normal.pf
 #define s_lvl_ram s_audio_buf.normal.lvl
 /* Loop cache view is s_audio_buf.loop (loop_preload / fill_block). */
@@ -122,7 +140,7 @@ static bool     s_loop_cache_ok;  /* loop_len fits in cache and it is loaded */
 static uint32_t s_loop_len;       /* blocks in the loop */
 static uint32_t s_loop_pos;       /* next cache index to serve (0..loop_len-1) */
 static volatile bool s_loop_pf_dirty;  /* loop stopped: reset prefetch on feed */
-static bool     s_lvl_loaded;     /* level array read into RAM for this song */
+static volatile bool s_lvl_loaded;     /* level array read into RAM for this song */
 
 static void loop_set_end(void)
 {
@@ -144,7 +162,7 @@ static void loop_preload(void)
 	 * read so a failed/partial load cannot be treated as VU data, and so a
 	 * successful load is re-fetched after the loop ends. */
 	s_lvl_loaded = false;
-	if (emmc_read_blocks(s_song_block_start + s_loop_start, s_audio_buf.loop, s_loop_len)) {
+	if (emmc_read_audio(s_song_block_start + s_loop_start, s_audio_buf.loop, s_loop_len)) {
 		s_loop_cache_ok = true;
 		s_loop_pos = 0;
 	}
@@ -236,25 +254,6 @@ static void lvl_setup(uint32_t block_start, uint32_t block_count)
 	s_lvl_loaded  = false;
 }
 
-static int16_t adpcm_step(uint8_t nibble, int ch)
-{
-	int step = s_step_table[(uint8_t)s_sidx[ch]];
-	int diff = step >> 3;
-	if (nibble & 4u) diff += step;
-	if (nibble & 2u) diff += step >> 1;
-	if (nibble & 1u) diff += step >> 2;
-	if (nibble & 8u) diff = -diff;
-	int pred = s_pred[ch] + diff;
-	if (pred >  32767) pred =  32767;
-	if (pred < -32768) pred = -32768;
-	s_pred[ch] = (int16_t)pred;
-	int idx = s_sidx[ch] + s_index_table[nibble & 0xFu];
-	if (idx < 0)  idx = 0;
-	if (idx > 88) idx = 88;
-	s_sidx[ch] = (int8_t)idx;
-	return s_pred[ch];
-}
-
 /* Basic mode's only effect: gate one or more stems while their track
  * buttons are held with function down (see audio.h). Bit s = stem s gated;
  * 0 = none. Fixed-rate chop (no tempo sync available -- same constraint as
@@ -266,193 +265,277 @@ void audio_set_gate_mask(uint8_t mask) { s_gate_mask = mask & 0x0Fu; }
 
 /* ── Buffer fill ────────────────────────────────────────────────────────────── */
 
-/* Mix + ADPCM-decode one 512-byte block (4 stereo stems) into 128 stereo frames.
- * Shared by the prefetch path and the in-RAM loop cache so both stay identical. */
-static void decode_block(const uint8_t *blk, int32_t *buf)
+/* Mix one 512-byte ADPCM block into 128 stereo frames in the ring or
+ * reverse cache. Keep full precision until all four stems are summed. */
+static int32_t s_pcm[FRAMES_PER_BLOCK * CHANNELS];
+
+static inline int unpack(int pred, int entry)
 {
-	int32_t bufpeak = 0;
-	/* Snapshot once per block (not per sample): which stems, if any, are
-	 * gated, and whether this block falls in the "on" or "off" half of the
-	 * cycle. */
-	uint8_t gate_mask = s_gate_mask;
-	bool gate_on = (s_cur_block % GATE_CYCLE_BLOCKS) < (GATE_CYCLE_BLOCKS / 2u);
-	for (uint32_t i = 0; i < FRAMES_PER_BLOCK; i++) {
-		int32_t l = 0, r = 0;
-		/* Mix all 4 stems: each stem = 128 bytes (64 L + 64 R) */
-		for (int stem = 0; stem < 4; stem++) {
-			uint32_t ol = (uint32_t)stem * 128u + i / 2u;
-			uint32_t or_ = (uint32_t)stem * 128u + 64u + i / 2u;
-			uint8_t bl  = blk[ol];
-			uint8_t br  = blk[or_];
-			uint8_t nl  = (i & 1u) ? (bl >> 4) : (bl & 0xFu);
-			uint8_t nr  = (i & 1u) ? (br >> 4) : (br & 0xFu);
-			/* Decode every stem (advances its ADPCM predictor even when
-			 * silenced, so a muted fader never desyncs the decoder), then
-			 * scale by the live fader gain (0..256, 256 = unity). */
-			int32_t g = s_stem_gain[stem];
-			if ((gate_mask & (1u << stem)) && !gate_on) g = 0;
-			l += (adpcm_step(nl, stem * 2)     * g) >> 8;
-			r += (adpcm_step(nr, stem * 2 + 1) * g) >> 8;
+	return __SSAT(pred + (entry >> 8), 16);
+}
+
+static __attribute__((optimize("O3"))) void decode_block(const uint8_t *blk, int16_t *dest, uint32_t block)
+{
+	int32_t *buf = s_pcm;
+	uint8_t gate = block % GATE_CYCLE_BLOCKS < GATE_CYCLE_BLOCKS / 2 ? 0 : s_gate_mask;
+	/* Keep the predictor in a register for a whole channel. Muted stems
+	 * still advance so that restoring the gain is sample synchronous. */
+	for (int ch = 0; ch < 8; ch++) {
+		int gain = gate & (1u << (ch / 2)) ? 0 : s_stem_gain[ch / 2];
+		int pred = s_dec.pred[ch];
+		unsigned idx = s_dec.idx[ch];
+		int32_t *out = buf + (ch & 1);
+#pragma GCC unroll 4
+		for (int i = 0; i < 64; i++) {
+			unsigned byte = *blk++;
+			int entry = s_ima[idx][byte & 15];
+			pred = unpack(pred, entry);
+			out[4 * i] = (ch < 2 ? 0 : out[4 * i]) + pred * gain;
+			entry = s_ima[(uint8_t)entry][byte >> 4];
+			pred = unpack(pred, entry);
+			out[4 * i + 2] = (ch < 2 ? 0 : out[4 * i + 2]) + pred * gain;
+			idx = (uint8_t)entry;
 		}
-		/* Average 4 stems (>>2): sum of four ±32767 values is ±131068,
-		 * so >>2 → ±32767 max and NEVER clips. The old >>1 clipped hard
-		 * whenever 2+ stems were loud → constant crunch/clicks. Make up
-		 * the 6 dB with the speaker volume. Clamp kept as a safety net. */
-		l >>= 2;
-		r >>= 2;
-		if (l >  32767) l =  32767;
-		if (l < -32768) l = -32768;
-		if (r >  32767) r =  32767;
-		if (r < -32768) r = -32768;
-		/* Track buffer peak for the LED visualizer. */
-		int32_t al = l < 0 ? -l : l;
-		int32_t ar = r < 0 ? -r : r;
-		if (al > bufpeak) bufpeak = al;
-		if (ar > bufpeak) bufpeak = ar;
-		/* 16-bit sample → 24-bit right-aligned (bits[23:8]) */
-		buf[2 * i]     = (int32_t)(l << 8);
-		buf[2 * i + 1] = (int32_t)(r << 8);
+		s_dec.pred[ch] = pred;
+		s_dec.idx[ch] = idx;
 	}
-	/* Peak-hold for the LED VU. Main reads + resets this every loop and
-	 * applies its own time-based decay — so the meter stays smooth even
-	 * while the feed thread is busy in a multi-block eMMC read. */
-	if (bufpeak > s_peak) s_peak = bufpeak;
+	/* Four full-scale Q8 products fit in 26 signed bits. */
+#pragma GCC unroll 8
+	for (int i = 0; i < 256; i++) dest[i] = buf[i] >> 10;
+}
+
+/* Continuous ADPCM has no seek headers. Save state every 48 blocks,
+ * then decode a small window forward and emit stereo pairs backwards.
+ * The prefetch and level storage holds both encoded and decoded halves. */
+#define HISTORY 640u
+static struct decoder s_history[HISTORY], s_before[WINDOW];
+static uint32_t s_oldest, s_reverse_left;
+
+static void checkpoint(void)
+{
+	if (s_cur_block % WINDOW) return;
+	uint32_t index = s_cur_block / WINDOW;
+	s_history[index % HISTORY] = s_dec;
+	if (index >= HISTORY && index - HISTORY + 1 > s_oldest)
+		s_oldest = index - HISTORY + 1;
+}
+
+static bool reverse_block(int16_t *buf)
+{
+	if (s_cur_block <= s_oldest * WINDOW) return false;
+	if (!s_reverse_left) {
+		s_lvl_loaded = false;
+		uint32_t index = (s_cur_block - 1) / WINDOW;
+		uint32_t start = index * WINDOW;
+		uint32_t count = s_cur_block - start;
+		if (!emmc_read_audio(s_song_block_start + start,
+				     s_audio_buf.reverse.encoded[0], count)) return false;
+		s_dec = s_history[index % HISTORY];
+		for (uint32_t i = 0; i < count; i++) {
+			s_before[i] = s_dec;
+			decode_block(s_audio_buf.reverse.encoded[i],
+				     s_audio_buf.reverse.pcm[i], start + i);
+		}
+		s_reverse_left = count;
+	}
+	uint32_t pos = --s_reverse_left;
+	const int16_t *pcm = s_audio_buf.reverse.pcm[pos];
+	for (int i = 0; i < 256; i += 2) {
+		buf[i] = pcm[254 - i];
+		buf[i+1] = pcm[255 - i];
+	}
+	s_dec = s_before[pos];
+	s_cur_block--;
+	return true;
+}
+
+static bool forward_block(int16_t *buf)
+{
+	/* Consume loop start on the feed thread so the saved ADPCM state and
+	 * block position are an atomic, decoder-owned boundary. */
+	if (s_loop_start_req && s_cur_block < s_song_block_count) {
+		s_loop_start_req = false;
+		s_loop_start = s_cur_block;
+		s_loop_dec = s_dec;
+		loop_set_end();
+		s_loop_active = s_loop_end > s_loop_start;
+		loop_preload();
+		s_loop_pf_dirty = false;
+	}
+
+	/* Loop stopped (Play released / song changed): drop any stale prefetch
+	 * so the normal path re-reads from the current position, and drop the
+	 * cache we no longer need. */
+	if (s_loop_pf_dirty) {
+		s_loop_pf_dirty = false;
+		s_loop_cache_ok = false;
+		s_lvl_loaded = false;  /* loop cache reused the level RAM */
+		s_pf_pos = s_pf_count = 0;
+	}
+
+	/* Seamless in-RAM loop: every pass is served from s_loop_buf, never
+	 * touching eMMC, so the wrap is an instant pointer reset (no stall). */
+	if (s_loop_active && s_loop_cache_ok) {
+		checkpoint();
+		decode_block(s_audio_buf.loop + s_loop_pos * 512u, buf, s_cur_block);
+		if (++s_loop_pos >= s_loop_len) {
+			s_loop_pos = 0;
+			s_cur_block = s_loop_start;
+			s_dec = s_loop_dec;
+		} else {
+			s_cur_block++;
+		}
+		return true;
+	}
+
+	if (s_loop_active && s_cur_block >= s_loop_end) {
+		s_cur_block = s_loop_start;
+		s_pf_pos = s_pf_count = 0;
+		s_dec = s_loop_dec;
+	} else if (s_cur_block >= s_song_block_count) {
+		change_song(1);
+		s_cur_block = 0;
+		s_pf_pos = s_pf_count = 0;   /* force refill from block 0 */
+		s_dec = (struct decoder){0};
+		s_oldest = 0;
+		s_loop_active = false;
+		s_loop_cache_ok = false;
+	}
+
+	/* Refill prefetch buffer when exhausted (batched CMD18 streaming read). */
+	if (s_pf_pos >= s_pf_count) {
+		uint32_t remaining = (s_cur_block < s_song_block_count)
+			? s_song_block_count - s_cur_block : 0;
+		uint32_t n = remaining < PREFETCH_BLOCKS ? remaining : PREFETCH_BLOCKS;
+		if (n == 0)
+			return false;
+		uint32_t t0 = k_cycle_get_32();
+		bool ok = emmc_read_audio(s_song_block_start + s_cur_block, s_pf_buf, n);
+		uint32_t dt = k_cycle_get_32() - t0;
+		/* µs per block = cycles / (cyc_per_us) / n */
+		s_last_read_us = k_cyc_to_us_floor32(dt) / (n ? n : 1u);
+		if (s_last_read_us > s_max_read_us) s_max_read_us = s_last_read_us;
+		if (ok) {
+			s_pf_count = n;
+			s_pf_pos   = 0;
+		} else {
+			s_pf_count = s_pf_pos = 0;
+			return false;
+		}
+
+		/* Load the whole (decimated) level array into RAM once, at the
+		 * first refill of the song, while we own the bus. One-time only. */
+		if (s_lvl_present && !s_lvl_loaded && s_last_read_us <= 700) {
+			if (emmc_read_audio(s_lvl_start, s_lvl_ram, s_lvl_blocks))
+				s_lvl_loaded = true;
+		}
+	}
+
+	{
+		const uint8_t *blk = s_pf_buf + s_pf_pos * 512u;
+		s_pf_pos++;
+		checkpoint();
+		decode_block(blk, buf, s_cur_block++);
+		return true;
+	}
+}
+
+#include "transport.h"
+
+static struct transport s_transport;
+static volatile int s_shuttle;
+static volatile bool s_hard_stop, s_coasting;
+
+/* The factory transmitter taps I2S before the two analog volume controls.
+ * Scale the final, already mixed 24-bit stereo signal. Unity on local routes
+ * is bit exact. A linked ramp avoids steps on a route or volume change. */
+static volatile unsigned s_output_target = 256;
+static unsigned s_output_gain = 256;
+
+uint32_t audio_queue_barrier(void)
+{
+	/* Up to 48 buffers in flight plus two 128-frame blocks for a
+	 * full-range gain change and one block that may already be filling. */
+	return s_blocks_fed + NUM_BLOCKS + 3;
+}
+
+bool audio_queue_passed(uint32_t barrier)
+{
+	return (int32_t)(s_blocks_fed - barrier) >= 0;
+}
+
+void audio_output_level(bool wireless, unsigned level)
+{
+	static const uint8_t gain[] = {0, 8, 15, 24, 38, 60, 96, 152};
+	s_output_target = wireless ? gain[level & 7u] : 256;
+}
+
+static __attribute__((optimize("O3"))) void output_gain(int32_t *buf)
+{
+	int target = s_output_target, gain = s_output_gain;
+	if (gain == target) {
+		if (gain == 256) return;
+		/* Keep level zero on the same word-wide path. The size-optimized
+		 * C library clears byte by byte, which costs more than scaling. */
+#pragma GCC unroll 4
+		for (int i = 0; i < FRAMES_PER_BLOCK * 2; i++)
+			buf[i] = buf[i] * gain >> 8;
+		return;
+	}
+	for (int i = 0; i < FRAMES_PER_BLOCK * 2; i += 2) {
+		gain += (target > gain) - (target < gain);
+		buf[i] = buf[i] * gain >> 8;
+		buf[i + 1] = buf[i + 1] * gain >> 8;
+	}
+	s_output_gain = gain;
 }
 
 static void fill_block(int32_t *buf)
 {
 	if (s_source == AUDIO_SRC_TONE) {
-		for (uint32_t i = 0; i < FRAMES_PER_BLOCK; i++) {
+		for (int i = 0; i < 256; i += 2) {
 			float y = TONE_K * s_y1 - s_y2;
 			s_y2 = s_y1;
 			s_y1 = y;
-			int32_t s = (int32_t)y;
-			buf[2 * i]     = s;
-			buf[2 * i + 1] = s;
+			buf[i] = buf[i+1] = (int32_t)y;
 		}
+		output_gain(buf);
 		return;
 	}
-
-	if (s_source == AUDIO_SRC_ADPCM && s_playing && s_song_block_count > 0
-	    && !emmc_write_multi_active()) {
-		/* Consume loop start on the feed thread so the saved ADPCM state and
-		 * block position are an atomic, decoder-owned boundary. */
-		if (s_loop_start_req) {
-			s_loop_start_req = false;
-			s_loop_start = s_cur_block < s_song_block_count ? s_cur_block : 0;
-			for (int i = 0; i < 8; i++) {
-				s_loop_pred[i] = s_pred[i];
-				s_loop_sidx[i] = s_sidx[i];
-			}
-			loop_set_end();
-			s_loop_active = s_loop_end > s_loop_start;
-			loop_preload();
-			s_loop_pf_dirty = false;
-		}
-
-		/* Loop stopped (Play released / song changed): drop any stale prefetch
-		 * so the normal path re-reads from the current position, and drop the
-		 * cache we no longer need. */
-		if (s_loop_pf_dirty) {
-			s_loop_pf_dirty = false;
-			s_loop_cache_ok = false;
-			s_lvl_loaded = false;  /* loop cache reused the level RAM */
-			s_pf_pos = s_pf_count = 0;
-		}
-
-		/* Seamless in-RAM loop: every pass is served from s_loop_buf, never
-		 * touching eMMC, so the wrap is an instant pointer reset (no stall). */
-		if (s_loop_active && s_loop_cache_ok) {
-			decode_block(s_audio_buf.loop + s_loop_pos * 512u, buf);
-			if (++s_loop_pos >= s_loop_len) {
-				s_loop_pos = 0;
-				s_cur_block = s_loop_start;
-				for (int i = 0; i < 8; i++) {
-					s_pred[i] = s_loop_pred[i];
-					s_sidx[i] = s_loop_sidx[i];
-				}
-			} else {
-				s_cur_block++;
-			}
-			return;
-		}
-
-		if (s_loop_active && s_cur_block >= s_loop_end) {
-			s_cur_block = s_loop_start;
-			s_pf_pos = s_pf_count = 0;
-			for (int i = 0; i < 8; i++) {
-				s_pred[i] = s_loop_pred[i];
-				s_sidx[i] = s_loop_sidx[i];
-			}
-		} else if (s_skip_req != 0 || s_cur_block >= s_song_block_count) {
-			change_song(s_skip_req < 0 ? -1 : 1);  /* rocker skip, or natural end */
-			s_skip_req  = 0;
-			s_cur_block = 0;
-			s_pf_pos = s_pf_count = 0;   /* force refill from block 0 */
-			for (int i = 0; i < 8; i++) { s_pred[i] = 0; s_sidx[i] = 0; }
-			s_loop_active = false;
-			s_loop_cache_ok = false;
-		}
-
-		/* Refill prefetch buffer when exhausted (batched CMD18 streaming read). */
-		if (s_pf_pos >= s_pf_count) {
-			uint32_t remaining = (s_cur_block < s_song_block_count)
-				? s_song_block_count - s_cur_block : 0;
-			uint32_t n = remaining < PREFETCH_BLOCKS ? remaining : PREFETCH_BLOCKS;
-			if (n == 0)
-				goto tone_fallback;
-			uint32_t t0 = k_cycle_get_32();
-			bool ok = emmc_read_blocks(s_song_block_start + s_cur_block, s_pf_buf, n);
-			uint32_t dt = k_cycle_get_32() - t0;
-			/* µs per block = cycles / (cyc_per_us) / n */
-			s_last_read_us = k_cyc_to_us_floor32(dt) / (n ? n : 1u);
-			if (s_last_read_us > s_max_read_us) s_max_read_us = s_last_read_us;
-			if (ok) {
-				s_pf_count = n;
-				s_pf_pos   = 0;
-			} else {
-				s_pf_count = s_pf_pos = 0;
-				goto tone_fallback;
-			}
-
-			/* Load the whole (decimated) level array into RAM once, at the
-			 * first refill of the song, while we own the bus. One-time only. */
-			if (s_lvl_present && !s_lvl_loaded) {
-				if (emmc_read_blocks(s_lvl_start, s_lvl_ram, s_lvl_blocks))
-					s_lvl_loaded = true;
-			}
-		}
-
-		{
-			const uint8_t *blk = s_pf_buf + s_pf_pos * 512u;
-			s_pf_pos++;
-			s_cur_block++;
-			decode_block(blk, buf);
-			return;
-		}
-tone_fallback:
-		/* Seed the resonator on first use. tone_reset() is otherwise only
-		 * reached via audio_set_source(AUDIO_SRC_TONE), which main never calls
-		 * — so both state vars sat at 0 and this "audible indicator" emitted
-		 * pure silence, making a failed eMMC read look like a quiet passage. */
-		if (s_y1 == 0.0f && s_y2 == 0.0f) tone_reset();
-		/* eMMC read failed: output tone as audible indicator (vs silence = invisible) */
-		for (uint32_t i = 0; i < FRAMES_PER_BLOCK; i++) {
-			float y = TONE_K * s_y1 - s_y2;
-			s_y2 = s_y1; s_y1 = y;
-			int32_t s = (int32_t)y;
-			buf[2 * i]     = s;
-			buf[2 * i + 1] = s;
-		}
+	if (s_hard_stop) {
+		s_hard_stop = false;
+		s_transport = (struct transport){0};
+		s_coasting = false;
+	}
+	if (s_source != AUDIO_SRC_ADPCM || !s_song_block_count || emmc_write_multi_active()) {
+		memset(buf, 0, BLOCK_BYTES);
+		s_output_gain = s_output_target;
 		return;
 	}
-
-	/* Silence (paused or no song loaded) */
-	for (uint32_t i = 0; i < CHANNELS * FRAMES_PER_BLOCK; i++)
-		buf[i] = 0;
+	int skip = s_skip_req;
+	if (skip && !s_transport.speed) {
+		s_skip_req = 0;
+		change_song(skip);
+		skip = 0;
+		s_dec = (struct decoder){0};
+		s_cur_block = s_oldest = s_pf_pos = s_pf_count = s_reverse_left = 0;
+		s_loop_active = s_loop_cache_ok = s_loop_start_req = false;
+		s_transport = (struct transport){0};
+	}
+	int dir = s_shuttle;
+	int target = !s_playing || skip ? 0 : dir < 0 ? -UNITY : dir > 0 ? FAST : UNITY;
+	s_coasting = transport_render(&s_transport, buf, target);
+	if (s_coasting && !s_lvl_loaded) {
+		int peak = 0;
+		for (int i = 0; i < 256; i += 4) {
+			int v = buf[i] >> 8;
+			if (v < 0) v = -v;
+			if (v > peak) peak = v;
+		}
+		if (peak > s_peak) s_peak = peak;
+	}
+	output_gain(buf);
 }
-
-/* ── Feed thread ─────────────────────────────────────────────────────────────── */
 
 static void feed_main(void *a, void *b, void *c)
 {
@@ -595,14 +678,21 @@ void audio_load_song(uint32_t block_start, uint32_t block_count)
 	s_song_block_count = block_count;
 	s_cur_block        = 0;
 	s_pf_pos = s_pf_count = 0;
-	for (int i = 0; i < 8; i++) { s_pred[i] = 0; s_sidx[i] = 0; }
+	s_dec = (struct decoder){0};
+	s_oldest = s_reverse_left = 0;
+	s_skip_req = s_shuttle = 0;
+	s_last_read_us = 0;
+	s_hard_stop = true;
 	lvl_setup(block_start, block_count);
 }
 
 void audio_set_levels_enabled(bool enabled) { s_lvl_enabled = enabled; }
 
 void audio_play(void)  { s_playing = true; }
-void audio_pause(void) { s_playing = false; }
+void audio_pause(void) { s_shuttle = 0; s_playing = false; }
+void audio_stop_for_io(void) { audio_pause(); s_hard_stop = true; }
+bool audio_busy(void) { return s_playing || s_coasting; }
+void audio_shuttle(int dir) { s_shuttle = dir; }
 void audio_skip(int dir) { s_skip_req = (dir < 0) ? -1 : 1; }
 
 void audio_loop_start(void)

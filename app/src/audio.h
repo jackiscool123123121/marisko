@@ -31,6 +31,10 @@ void audio_set_source(audio_source_t src);
 
 /* True once the I2S TX stream has actually started (START trigger succeeded). */
 bool audio_running(void);
+void audio_output_level(bool wireless, unsigned level);
+/* One full TX queue plus a stereo gain ramp. Wrap-safe over 32-bit counts. */
+uint32_t audio_queue_barrier(void);
+bool audio_queue_passed(uint32_t barrier);
 
 /* ── ADPCM playback ─────────────────────────────────────────────────────────── */
 
@@ -64,6 +68,10 @@ void audio_set_gate_mask(uint8_t mask);
 /* Play / pause / toggle. Safe to call from the main thread at any time. */
 void audio_play(void);
 void audio_pause(void);
+/* USB disk operations must bypass the audible coast-down. */
+void audio_stop_for_io(void);
+bool audio_busy(void);
+void audio_shuttle(int dir);  /* -1 reverse, 0 normal, +1 fast */
 void audio_toggle(void);
 bool audio_is_playing(void);
 

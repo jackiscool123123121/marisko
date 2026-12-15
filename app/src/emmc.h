@@ -65,6 +65,8 @@ void emmc_bus_unlock(void);
  * buf must hold num_blocks * 512 bytes and be 4-byte aligned. */
 bool emmc_read_blocks(uint32_t block_addr, uint8_t *buf, uint32_t num_blocks);
 
+/* Audio streaming uses SPIM3 for payloads with CRC-checked GPIO fallback. */
+bool emmc_read_audio(uint32_t block_addr, uint8_t *buf, uint32_t num_blocks);
 /* Total capacity in 512-byte blocks (valid after emmc_init succeeds). */
 uint32_t emmc_capacity_blocks(void);
 

@@ -11,6 +11,7 @@
 #include "audio.h"
 #include "disk.h"
 #include "battery.h"
+#include "bluetooth.h"
 
 struct btn_db { bool raw_prev, stable; uint8_t cnt; };
 
@@ -27,15 +28,8 @@ static volatile int s_vol_level = 3;
 static volatile bool g_settings_dirty;
 
 /* Speaker volume: 8 levels (0 = mute … 7 = loud) → TAS2505 P1/R46 attenuation
- * (0x00 = 0 dB loudest, larger = quieter). File scope: both main() (jack-sense
- * switch) and ui_main() (vol +/- button) apply it. */
+ * (0x00 = 0 dB loudest, larger = quieter). Only main() writes the codecs. */
 static const uint8_t vol_r46[8] = {0x7F, 0x48, 0x3C, 0x30, 0x24, 0x18, 0x0C, 0x00};
-
-/* Output routing: speaker (TAS2505) or headphones (CS42L42) -- exactly one is
- * unmuted at a time. Written by main()'s jack-sense polling, read by
- * ui_main()'s vol +/- handling to know which codec path to adjust. volatile
- * for that cross-thread visibility (same reasoning as g_settings_dirty). */
-static volatile bool s_hp_out;
 
 /* On any fatal error (incl. stack-overflow fault with HW_STACK_PROTECTION):
  * light all 8 LEDs solid and feed the WDT forever, so a crash is visible. */
@@ -145,6 +139,7 @@ static void enter_system_off(void)
 	 * clocked-but-unmuted amp can murmur on its own. (Both helpers mute before
 	 * cutting, so the drivers discharge quietly rather than stepping to ground
 	 * — that step is the power-off pop.) */
+	bluetooth_shutdown();
 	if (g_settings_dirty) settings_flush();
 
 	codec_power_down();
@@ -192,6 +187,29 @@ static void hp_apply_level(int lvl)
 		codec_headphone_volume(vol_hp[lvl]);
 		codec_headphone_mute(false);
 	}
+}
+
+/* Main owns all codec I/O, including volume. Leaving the headphone codec
+ * clocked in wireless mode keeps LRCLK present on the transmitter bus. */
+static void apply_output(bool jack)
+{
+	enum { NONE, SPEAKER, WIRED, WIRELESS };
+	static int route = NONE, level = -1;
+	int next = bluetooth_mute_local() ? WIRELESS : jack ? WIRED : SPEAKER;
+	int volume = s_vol_level;
+	audio_output_level(next == WIRELESS || bluetooth_preparing(), volume);
+	if (route == next && volume == level) return;
+	if (route != next) {
+		if (next != SPEAKER) codec_speaker_mute(true);
+		if (next != WIRED) codec_headphone_mute(true);
+	}
+	if (next == WIRED) hp_apply_level(volume);
+	if (next == SPEAKER) {
+		codec_speaker_volume(vol_r46[volume]);
+		if (route != next) codec_speaker_mute(false);
+	}
+	route = next;
+	level = volume;
 }
 
 /* Decode the AIN0 track-button ladder into a bitmask of held stems (bit s = stem
@@ -243,10 +261,10 @@ static volatile uint8_t s_solo_mask = 0;
  * and LED-fill animation underneath the gate gesture. */
 static volatile bool s_gate_gesture;
 
-/* Once a function hold has been used for a gate gesture, that whole
+/* Once a function hold has been used as a chord or for Bluetooth, that
  * continuous hold is disqualified from also becoming a power-off hold --
  * even after the track button releases and function is still down. Only
- * clears on a full physical release of function (in main(), below), so
+ * clears on a full debounced release of function (in ui_main), so
  * letting go of just the track button never suddenly starts the shutdown
  * countdown/animation mid-hold. */
 static volatile bool s_fn_hold_tainted;
@@ -289,8 +307,11 @@ static void ui_main(void *a, void *b, void *c)
 	bool    play_prev   = false;
 	bool    volup_prev  = false;
 	bool    voldn_prev  = false;
-	bool    next_prev   = false;
-	bool    prev_prev   = false;
+	int rocker = 0;
+	bool shuttling = false;
+	struct btn_db db_fn = {0};
+	struct bt_gesture gesture = {0};
+	bool selecting = false;
 	/* Hold-to-repeat timing for vol +/-, in wall-clock ms rather than tick
 	 * counts (matching trk_press_ms's own pattern below) so it stays correct
 	 * regardless of this thread's actual tick cadence -- tick-counted repeat
@@ -370,7 +391,16 @@ static void ui_main(void *a, void *b, void *c)
 		 * Function-held takes over the track buttons entirely -- no solo/mute
 		 * toggle for this gesture -- and each gate stops the instant either
 		 * function or that stem's button is released. */
-		bool fn_held_now = !(NRF_P0->IN & (1u << 27));   /* active-low */
+		bool fn_held_now = debounce(!(NRF_P0->IN & (1u << 27)), &db_fn);
+		if (!fn_held_now) s_fn_hold_tainted = false;
+		/* A choice consumes the track press through its full release. */
+		if (!cur) selecting = false;
+		if (bluetooth_selecting() && cur && !fn_held_now && !trk_held &&
+		    !selecting && !usb_upload_active() && !(cur & (cur - 1))) {
+			bluetooth_request(BT_PICK_1 + __builtin_ctz(cur));
+			selecting = true;
+		}
+		if (selecting) cur = 0;
 		if (fn_held_now && cur) {
 			audio_set_gate_mask(cur);
 			s_gate_gesture = true;   /* tell main()'s power-off hold to sit this one out */
@@ -402,22 +432,17 @@ static void ui_main(void *a, void *b, void *c)
 		if (play_now && !play_prev) {
 			play_press_ms = k_uptime_get();
 			play_was_playing = audio_is_playing();
-			/* Arm the momentary loop at the press boundary. This avoids losing a
-			 * hold while the audio feed is busy; a short press is resolved as the
-			 * ordinary play/pause action when it is released below. */
-			audio_play();
+			loop_hold_fired = false;
+			if (!play_was_playing) audio_play();
+		}
+		if (play_now && !loop_hold_fired && k_uptime_get() - play_press_ms >= LOOP_HOLD_MS) {
+			audio_shuttle(0);
 			audio_loop_start();
 			loop_hold_fired = true;
 		}
 		if (!play_now && play_prev) {
-			audio_loop_stop();
-			if (k_uptime_get() - play_press_ms < LOOP_HOLD_MS) {
-				/* The press temporarily starts playback so a hold can loop. For
-				 * a short tap, resolve exactly one normal toggle from the state
-				 * before the press—never play-then-toggle. */
-				if (play_was_playing) audio_pause();
-				else                 audio_play();
-			}
+			if (loop_hold_fired) audio_loop_stop();
+			else if (play_was_playing) audio_pause();
 		}
 		play_prev = play_now;
 		bool looping_now = play_now && loop_hold_fired;
@@ -429,6 +454,12 @@ static void ui_main(void *a, void *b, void *c)
 		bool next_now  = debounce(ain1 >= 1080 && ain1 <= 1340, &db_next);
 		bool voldn_now = debounce(ain1 >=  620 && ain1 <=  860, &db_voldn);
 		bool prev_now  = debounce(ain1 >=  300 && ain1 <=  520, &db_prev);
+
+		bool chord = trk_stable || raw_mask || play_now || next_now || prev_now || volup_now || voldn_now;
+		enum bt_action action = bt_gesture_step(&gesture, k_uptime_get_32(), fn_held_now,
+		                                        chord || usb_upload_active());
+		if (fn_held_now && (gesture.third || chord)) s_fn_hold_tainted = true;
+		bluetooth_request(action);
 
 		/* Vol +/- with hold-to-repeat: step once on the press edge, then after a
 		 * ~180 ms hold, auto-repeat every ~70 ms while held. Wall-clock based
@@ -461,8 +492,6 @@ static void ui_main(void *a, void *b, void *c)
 		else if (vol_step < 0 && s_vol_level > 0) s_vol_level--;
 		else vol_step = 0;
 		if (vol_step != 0 && !looping_now) {
-			if (s_hp_out) hp_apply_level(s_vol_level);
-			else          codec_speaker_volume(vol_r46[s_vol_level]);
 			s_meter_ticks = 120;   /* ~1 s of volume bar at this thread's 8 ms tick */
 		}
 		/* Persist volume on RELEASE, not per step: a held vol button auto-repeats
@@ -473,20 +502,30 @@ static void ui_main(void *a, void *b, void *c)
 		if ((volup_prev && !volup_now) || (voldn_prev && !voldn_now))
 			g_settings_dirty = true;
 
-		/* Prev/next rocker: skip song + ensure playing. Wraparound to/from the
-		 * ends is handled inside audio_skip -> change_song (modulo arithmetic in
-		 * audio.c), not here. */
-		if (looping_now) {
-			if (next_now && !next_prev) audio_loop_move(1);
-			if (prev_now && !prev_prev) audio_loop_move(-1);
-		} else {
-			if (next_now && !next_prev) { audio_skip(1);  audio_play(); }
-			if (prev_now && !prev_prev) { audio_skip(-1); audio_play(); }
+		/* Basic mode (TE guide p. 2). Sample Function on the rocker
+		 * edge. Releasing either key ends the shuttle. Do not reinterpret
+		 * a rocker still held after Function releases as a track skip. */
+		int direction = next_now ? 1 : prev_now ? -1 : 0;
+		if (shuttling && (!fn_held_now || direction != rocker || looping_now)) {
+			audio_shuttle(0);
+			shuttling = false;
 		}
+		if (direction && direction != rocker) {
+			if (looping_now) {
+				audio_loop_move(direction);
+			} else if (fn_held_now) {
+				s_fn_hold_tainted = true;
+				shuttling = true;
+				audio_shuttle(direction);
+				audio_play();
+			} else {
+				audio_skip(direction);
+				audio_play();
+			}
+		}
+		rocker = direction;
 		volup_prev = volup_now;
 		voldn_prev = voldn_now;
-		next_prev  = next_now;
-		prev_prev  = prev_now;
 
 		/* Fold in stem on/off + solo: while any stem is soloed, only soloed stems
 		 * play; otherwise muted stems are silenced. Fader gain is the base. */
@@ -547,7 +586,11 @@ static void ui_main(void *a, void *b, void *c)
 				pwm1_set_duty(NUM_PB_LEDS - 1 - s, (uint16_t)b);
 			}
 
-			if (audio_loop_active()) {
+			uint8_t bt_leds[4];
+			if (bluetooth_leds(k_uptime_get_32(), bt_leds)) {
+				for (int s = 0; s < NUM_TRK_LEDS; s++)
+					pwm0_set_duty(s, bt_leds[s] * PWM_TOP / 255);
+			} else if (audio_loop_active()) {
 				/* While Play is held, the track row shows the selected divider. */
 				int lit = 1 + (audio_loop_div_idx() * (NUM_TRK_LEDS - 1)) /
 				              (audio_loop_div_count() - 1);
@@ -590,6 +633,7 @@ int main(void)
 	NRF_POWER->RESETREAS = 0xFFFFFFFFUL;
 
 	NRF_PPI->CHENCLR = 0xFFFFFFFFUL;
+	bluetooth_init();
 
 	/* P1.10 = PIN_BTN_COM: power rail for button ladders and faders */
 	NRF_P1->PIN_CNF[10] = GPIO_OUT_CNF;
@@ -810,20 +854,9 @@ int main(void)
 	 * over multiple seconds of contact bounce, so starvation from the feed
 	 * thread is not a practical problem for it the way it was for buttons). */
 
-	/* Output routing: speaker (TAS2505) or headphones (CS42L42), chosen by the
-	 * CS42L42 jack-sense. Exactly one is unmuted. Debounce jack reads so a noisy
-	 * insert doesn't flap. Detect the initial state before the loop so booting
-	 * with headphones in starts on the right output. */
-	s_hp_out = codec_headphones_present();
-	int  hp_raw_prev = s_hp_out ? 1 : 0;   /* last raw jack read */
-	int  hp_debounce = 0;                /* consecutive stable raw reads */
-	if (s_hp_out) {
-		codec_speaker_mute(true);
-		hp_apply_level(s_vol_level);
-	} else {
-		codec_speaker_volume(vol_r46[s_vol_level]);
-		codec_speaker_mute(false);
-	}
+	bool jack = codec_headphones_present();
+	int hp_raw_prev = jack, hp_debounce = 0;
+	apply_output(jack);
 
 	/* Spawn the UI thread (faders + LED visualizers) at a priority ABOVE the
 	 * audio feed thread (K_PRIO_COOP(NUM_COOP-1)) so it preempts the feed's long
@@ -834,17 +867,11 @@ int main(void)
 	k_thread_name_set(&s_ui_thread, "ui");
 
 	int64_t off_hold_start = 0;   /* 0 = not currently holding function */
-	bool    fn_raw_prev = false;  /* physical P0.27 state, for detecting a full release */
 
 	while (1) {
 		bool uploading = usb_upload_active();
 
-		/* Clear the gate-hold taint only on a genuine full release of the
-		 * function button -- letting go of just the track button (still
-		 * holding function) must NOT re-arm the power-off hold mid-gesture. */
 		bool fn_raw_now = !(NRF_P0->IN & (1u << 27));
-		if (!fn_raw_now && fn_raw_prev) s_fn_hold_tainted = false;
-		fn_raw_prev = fn_raw_now;
 
 		/* Power off: a host command (rome bootloader's POWER_OFF) fires
 		 * immediately -- it isn't a physical hold, there's nothing to debounce.
@@ -863,15 +890,17 @@ int main(void)
 		if (!uploading && fn_down) {
 			if (off_hold_start == 0) {
 				off_hold_start = k_uptime_get();
-				s_gesture_active = true;   /* claim both LED rows from the UI thread */
 			}
 			int64_t held_ms = k_uptime_get() - off_hold_start;
+			if (held_ms >= 350) s_gesture_active = true;
 			int filled = (int)(held_ms * (NUM_PB_LEDS + NUM_TRK_LEDS) / 3000);
 			if (filled > NUM_PB_LEDS + NUM_TRK_LEDS) filled = NUM_PB_LEDS + NUM_TRK_LEDS;
-			for (int i = 0; i < NUM_PB_LEDS; i++)
-				pwm1_set_duty(i, (i < filled) ? PWM_TOP : 0);
-			for (int i = 0; i < NUM_TRK_LEDS; i++)
-				pwm0_set_duty(i, (NUM_PB_LEDS + i < filled) ? PWM_TOP : 0);
+			if (s_gesture_active) {
+				for (int i = 0; i < NUM_PB_LEDS; i++)
+					pwm1_set_duty(i, (i < filled) ? PWM_TOP : 0);
+				for (int i = 0; i < NUM_TRK_LEDS; i++)
+					pwm0_set_duty(i, (NUM_PB_LEDS + i < filled) ? PWM_TOP : 0);
+			}
 			if (held_ms >= 3000)
 				enter_system_off();   /* does not return */
 		} else if (off_hold_start != 0) {
@@ -889,7 +918,7 @@ int main(void)
 		 * feed thread itself, a worse version of the exact problem this whole
 		 * change fixes). ui_main sets g_settings_dirty on a vol release; this
 		 * just watches for it. */
-		if (g_settings_dirty && !uploading && !audio_is_playing())
+		if (g_settings_dirty && !uploading && !audio_busy())
 			settings_flush();
 
 		/* (Faders, track buttons, and both LED visualizers are handled by the
@@ -909,25 +938,13 @@ int main(void)
 				hp_debounce = 0;
 				hp_raw_prev = hp_raw;
 			}
-			if (hp_debounce >= 2 && hp_raw != (s_hp_out ? 1 : 0)) {
-				s_hp_out = hp_raw;
-				if (s_hp_out) {
-					codec_speaker_mute(true);
-					hp_apply_level(s_vol_level);
-				} else {
-					codec_headphone_mute(true);
-					codec_speaker_volume(vol_r46[s_vol_level]);
-					codec_speaker_mute(false);
-				}
-			}
+			if (hp_debounce >= 2) jack = hp_raw;
 		}
+		bluetooth_poll(uploading);
+		apply_output(jack);
 
 		/* (The pb + track LED visualizers are rendered by the UI thread.) */
 		bool playing = audio_is_playing();
-
-		/* Renode mirror: expose GPIO state for emulator observation */
-		*(volatile uint32_t *)0x2000FFF0 = NRF_P0->OUT;
-		*(volatile uint32_t *)0x2000FFF4 = NRF_P1->OUT;
 
 		usb_cdc_poll();
 
