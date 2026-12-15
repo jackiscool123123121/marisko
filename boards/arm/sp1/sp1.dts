@@ -30,7 +30,13 @@
 
 		app_partition: partition@20000 {
 			label = "sp1-app";
-			reg = <0x00020000 0x000BF000>;
+			reg = <0x00020000 0x000BD000>;
+		};
+
+		/* Two pages inside the former application slot. */
+		bt_bond_partition: partition@dd000 {
+			label = "marisko-bt";
+			reg = <0x000DD000 0x00002000>;
 		};
 	};
 };
@@ -70,5 +76,13 @@
 	compatible = "nordic,nrf-i2s";
 	status = "okay";
 	pinctrl-0 = <&i2s0_default>;
+	pinctrl-names = "default";
+};
+
+&uart0 {
+	status = "okay";
+	current-speed = <115200>;
+	/delete-property/ hw-flow-control;
+	pinctrl-0 = <&bt_uart_default>;
 	pinctrl-names = "default";
 };

@@ -1,0 +1,10 @@
+# Same addresses as boards/arm/sp1/sp1.dts. ROM_START_OFFSET reserves
+# 0..0x1ffff inside the app image. The SP-1 app area ends at 0xdefff.
+nvs_storage:
+  address: 0xdd000
+  size: 0x2000
+  region: flash_primary
+sp1_reserved:
+  address: 0xdf000
+  size: 0x21000
+  region: flash_primary

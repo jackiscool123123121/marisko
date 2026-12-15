@@ -471,7 +471,7 @@ static bool read_block_single(uint32_t block_addr, uint8_t *buf)
  * Disconnect value 0xFFFFFFFF = CONNECT bit set (nRF52840 PSEL encoding).
  * ─────────────────────────────────────────────────────────────────────────── */
 
-static uint8_t s_spim_tx[515] __attribute__((aligned(4))); /* [0xFE][data 512][crc_hi][crc_lo] */
+static uint8_t s_spim_data[515] __attribute__((aligned(4))); /* [0xFE][data 512][crc_hi][crc_lo] */
 
 static void spim3_init(void)
 {
@@ -616,7 +616,53 @@ bool emmc_read_block(uint32_t block_addr, uint8_t *buf)
 
 uint32_t emmc_crc_errors(void) { return s_crc_errors; }
 
-bool emmc_read_blocks(uint32_t block_addr, uint8_t *buf, uint32_t num_blocks)
+/* The GPIO start bit leaves CLK low for a mode-0 receive. Ping-pong
+ * between two DMA buffers, copying and verifying the previous payload
+ * while the peripheral clocks in the next one. The bus lock excludes
+ * CMD25 writes, which share the first buffer and always run at 16 MHz. */
+static uint8_t s_audio_rx[514] __aligned(4);
+static uint32_t s_audio_hz = SPIM_FREQUENCY_FREQUENCY_M16;
+
+static bool finish_audio_read(uint8_t *dst, const uint8_t *src)
+{
+	uint16_t got = ((uint16_t)src[512] << 8) | src[513];
+	memcpy(dst, src, 512);
+	if (crc16(dst, 512) == got) return true;
+	s_crc_errors++;
+	return false;
+}
+
+static bool read_audio_batch(uint8_t *buf, uint32_t count)
+{
+	uint8_t *prev = NULL;
+	bool ok = true;
+	NRF_SPIM3->FREQUENCY = s_audio_hz;
+	for (uint32_t i = 0; i < count; i++) {
+		if (!wait_for_data_start()) { ok = false; break; }
+		uint8_t *rx = i & 1 ? s_audio_rx : s_spim_data;
+		NRF_SPIM3->PSEL.SCK = PIN_CLK;
+		NRF_SPIM3->PSEL.MISO = PIN_DAT0;
+		NRF_SPIM3->TXD.MAXCNT = 0;
+		NRF_SPIM3->RXD.PTR = (uint32_t)rx;
+		NRF_SPIM3->RXD.MAXCNT = 514;
+		NRF_SPIM3->EVENTS_END = 0;
+		NRF_SPIM3->ENABLE = 7;
+		NRF_SPIM3->TASKS_START = 1;
+		if (prev) ok = finish_audio_read(buf + (i - 1) * 512, prev);
+		unsigned timeout = 100000;
+		while (!NRF_SPIM3->EVENTS_END && --timeout) {}
+		ok = ok && timeout && NRF_SPIM3->RXD.AMOUNT == 514;
+		NRF_SPIM3->ENABLE = 0;
+		NRF_SPIM3->PSEL.SCK = 0xFFFFFFFFu;
+		NRF_SPIM3->PSEL.MISO = 0xFFFFFFFFu;
+		if (!ok) break;
+		prev = rx;
+	}
+	NRF_SPIM3->FREQUENCY = SPIM_FREQUENCY_FREQUENCY_M16;
+	return ok && finish_audio_read(buf + (count - 1) * 512, prev);
+}
+
+static bool read_blocks(uint32_t block_addr, uint8_t *buf, uint32_t num_blocks, bool audio)
 {
 	if (!g_initialized || !buf || num_blocks == 0) return false;
 	if ((uint64_t)block_addr + num_blocks > (uint64_t)g_capacity_blocks) return false;
@@ -637,32 +683,50 @@ bool emmc_read_blocks(uint32_t block_addr, uint8_t *buf, uint32_t num_blocks)
 			goto out;
 		}
 
+		if (audio && s_audio_hz) {
+			bool ok = read_audio_batch(buf, num_blocks);
+			for (int i = 0; i < 16; i++) clock_pulse();
+			cmd12_stop();
+			if (ok) goto out;
+			s_audio_hz = s_audio_hz == SPIM_FREQUENCY_FREQUENCY_M16
+				? SPIM_FREQUENCY_FREQUENCY_M8 : 0;
+			continue;
+		}
+
 		bool crc_ok = true;
-		bool aborted = false;
 		for (uint32_t i = 0; i < num_blocks; i++) {
-			if (!wait_for_data_start()) { aborted = true; break; }
+			if (!wait_for_data_start()) {
+				cmd12_stop();
+				ret = false;
+				goto out;
+			}
 			uint8_t *blk = buf + i * 512u;
 			read_bytes_bitbang(blk, 512);
 			uint8_t c[2];
-			read_bytes_bitbang(c, 2);   /* CRC16, MSB byte first */
-			uint16_t got = ((uint16_t)c[0] << 8) | (uint16_t)c[1];
+			read_bytes_bitbang(c, 2);
+			uint16_t got = ((uint16_t)c[0] << 8) | c[1];
 			if (got != crc16(blk, 512)) { crc_ok = false; s_crc_errors++; }
-		}
-		if (aborted) {
-			cmd12_stop();
-			ret = false;
-			goto out;
 		}
 
 		for (int i = 0; i < 16; i++) clock_pulse();
 		cmd12_stop();
-		if (crc_ok) goto out;   /* ret is already true */
+		if (crc_ok) goto out;
 	}
 	/* exhausted retries; data is best-effort (ret stays true) */
 
 out:
 	k_mutex_unlock(&s_bus_lock);
 	return ret;
+}
+
+bool emmc_read_blocks(uint32_t addr, uint8_t *buf, uint32_t count)
+{
+	return read_blocks(addr, buf, count, false);
+}
+
+bool emmc_read_audio(uint32_t addr, uint8_t *buf, uint32_t count)
+{
+	return read_blocks(addr, buf, count, true);
 }
 
 uint32_t emmc_capacity_blocks(void)
@@ -791,16 +855,16 @@ static bool write_multi_block_locked(const uint8_t *buf)
 	/* Pack TX buffer: start token + data + CRC16.
 	 * Compute CRC first so it's ready before SPIM3 starts. */
 	uint16_t crc = crc16(buf, 512);
-	s_spim_tx[0]   = 0xFEu;
-	memcpy(s_spim_tx + 1, buf, 512);
-	s_spim_tx[513] = (uint8_t)(crc >> 8);
-	s_spim_tx[514] = (uint8_t)(crc & 0xFFu);
+	s_spim_data[0]   = 0xFEu;
+	memcpy(s_spim_data + 1, buf, 512);
+	s_spim_data[513] = (uint8_t)(crc >> 8);
+	s_spim_data[514] = (uint8_t)(crc & 0xFFu);
 
 	/* Blast 515 bytes via SPIM3 at 16 MHz (~257 µs).
 	 * CLK idles low (mode 0), MOSI drives DAT0 MSB-first — correct for native eMMC. */
 	NRF_SPIM3->PSEL.SCK   = PIN_CLK;   /* P0.06 = port 0, pin 6 */
 	NRF_SPIM3->PSEL.MOSI  = PIN_DAT0;  /* P0.07 = port 0, pin 7 */
-	NRF_SPIM3->TXD.PTR    = (uint32_t)s_spim_tx;
+	NRF_SPIM3->TXD.PTR    = (uint32_t)s_spim_data;
 	NRF_SPIM3->TXD.MAXCNT = 515u;
 	NRF_SPIM3->RXD.MAXCNT = 0u;
 	NRF_SPIM3->EVENTS_END  = 0u;

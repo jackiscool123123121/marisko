@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="1030" viewBox="0 0 840 1030" role="img" aria-labelledby="title desc">
+  <title id="title">Marisko SP-1 controls</title>
+  <desc id="desc">Button gestures for Bluetooth pairing, receiver selection, playback, loops, transport and power. A text guide is provided in the README.</desc>
+  <style>
+    text{font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;fill:#f1f6eb}
+    .tag,.section,.num{fill:#9ef0bd;font-size:19px;font-weight:750;letter-spacing:2px}
+    .title{font-size:58px;font-weight:780;letter-spacing:-2px}
+    .sub,.body{fill:#d2dfd6;font-size:20px}
+    .heading{font-weight:720;font-size:24px}
+    .pill{font-size:17px;font-weight:720;fill:#b5f3d3}
+    .foot{font-size:17px;fill:#bccbc1}
+  </style>
+  <rect width="840" height="1030" rx="30" fill="#111e1d"/>
+  <rect x="39" y="183" width="762" height="549" rx="19" fill="#192a28"/>
+  <rect x="39" y="754" width="762" height="214" rx="19" fill="#192a28"/>
+  <text x="54" y="57" class="tag">MARISKO / SP-1</text>
+  <text x="51" y="119" class="title">Controls at a glance</text>
+  <text x="54" y="151" class="sub">Bluetooth v2 and live transport</text>
+  <text x="69" y="226" class="section">BLUETOOTH</text>
+  <text x="69" y="274" class="num">01</text>
+  <text x="116" y="274" class="heading">Tap FN three times</text>
+  <text x="116" y="306" class="body">Pair the first time, reconnect, or switch Bluetooth off.</text>
+  <text x="69" y="352" class="num">02</text>
+  <text x="116" y="352" class="heading">Tap twice, then hold the third press for 1 second</text>
+  <text x="116" y="384" class="body">Search for new headphones. Put them in pairing mode first.</text>
+  <text x="69" y="430" class="num">03</text>
+  <text x="116" y="430" class="heading">Tap a pulsing track button if several devices appear</text>
+  <text x="116" y="462" class="body">T1 has the strongest signal. One receiver is picked automatically.</text>
+  <rect x="116" y="476" width="50" height="39" rx="10" fill="#243b3a"/>
+  <text x="129" y="501" class="pill">T1</text>
+  <rect x="175" y="476" width="50" height="39" rx="10" fill="#243b3a"/>
+  <text x="188" y="501" class="pill">T2</text>
+  <rect x="234" y="476" width="50" height="39" rx="10" fill="#243b3a"/>
+  <text x="247" y="501" class="pill">T3</text>
+  <rect x="293" y="476" width="50" height="39" rx="10" fill="#243b3a"/>
+  <text x="306" y="501" class="pill">T4</text>
+  <text x="360" y="501" class="foot">USB status can show advertised device names.</text>
+  <text x="69" y="567" class="num">04</text>
+  <text x="116" y="567" class="heading">Hold the third press for 3 seconds</text>
+  <text x="116" y="599" class="body">Switch Bluetooth off, not the player.</text>
+  <line x1="69" x2="770" y1="627" y2="627" stroke="#4c655a"/>
+  <text x="70" y="664" class="heading">LED cues</text>
+  <text x="70" y="696" class="body">All breathe: searching   •   Sweep: connected   •   Four flashes: failed</text>
+  <text x="69" y="793" class="section">PLAYBACK AND POWER</text>
+  <text x="69" y="836" class="body">Play: tap to play or pause. Hold to loop.</text>
+  <text x="69" y="873" class="body">Prev / Next: tap to skip. Hold FN + rocker to reverse / fast-forward.</text>
+  <text x="69" y="910" class="body">Volume: use + and −. While holding a loop, these resize it.</text>
+  <text x="69" y="947" class="body">Power: hold FN alone for 3 seconds, without taps first.</text>
+  <text x="54" y="1006" class="foot">FN = Function  /  Bluetooth starts off after reboot.</text>
+</svg>
